@@ -1,11 +1,11 @@
 import { rpc, track, flushQueue, ApiError, newId, sessionId, SIMULATE_FAIL } from './api.js';
 import {
   CATEGORIES, CURRENCIES, DEFAULT_RATES, BASE, fmt, parseNum, toBase, round2,
-  computeBalances, settle, planVsFact, validateExpense, validateTrip,
+  computeBalances, settle, planVsFact, validateExpense, validatePayment, validateTrip,
 } from './calc.js';
 
 const app = document.getElementById('app');
-const state = { token: null, data: null, showSettlement: false, reqId: null };
+const state = { token: null, data: null, showSettlement: false, reqId: null, payReqId: null };
 
 // ---------- утилиты интерфейса -------------------------------------------
 
@@ -242,10 +242,11 @@ async function createDemo() {
 async function openTrip(token, { silent = false } = {}) {
   const isNew = state.token !== token;
   state.token = token;
-  if (isNew) { state.showSettlement = false; state.reqId = null; }
+  if (isNew) { state.showSettlement = false; state.reqId = null; state.payReqId = null; }
   if (!silent) app.innerHTML = '<div class="loading"><div class="spinner"></div>Загружаем поездку…</div>';
   try {
     state.data = await rpc('get_trip', { p_token: token });
+    state.data.payments ||= []; // старая схема без таблицы payments
   } catch (err) {
     app.innerHTML = `
       <section class="card empty">
@@ -261,7 +262,7 @@ async function openTrip(token, { silent = false } = {}) {
 }
 
 function renderTrip() {
-  const { trip, participants, plan, expenses, role } = state.data;
+  const { trip, participants, plan, expenses, payments, role } = state.data;
   const canEdit = role === 'edit';
   const name = Object.fromEntries(participants.map((p) => [p.id, p.name]));
   const pvf = planVsFact(plan, expenses);
@@ -343,8 +344,10 @@ function renderTrip() {
       <div class="row-between"><h2>Кто кому сколько должен</h2>
         <button class="btn btn-primary btn-sm" id="settle-btn" type="button" ${expenses.length ? '' : 'disabled'}>
           ${state.showSettlement ? 'Пересчитать' : 'Рассчитать долги'}</button></div>
-      <div id="settlement">${state.showSettlement ? settlementHtml(participants, expenses, name) : '<p class="muted">Итог считается в USD по всем валютам сразу.</p>'}</div>
+      <div id="settlement">${state.showSettlement ? settlementHtml(participants, expenses, payments, name, canEdit) : '<p class="muted">Итог считается в USD по всем валютам сразу. Уже сделанные переводы между участниками вычитаются из долгов.</p>'}</div>
     </section>
+
+    ${(canEdit && expenses.length) || payments.length ? paymentsHtml(participants, payments, name, canEdit) : ''}
 
     ${canEdit ? `
     <section class="card">
@@ -402,15 +405,16 @@ function expenseFormHtml(participants) {
     </section>`;
 }
 
-function settlementHtml(participants, expenses, name) {
-  const bal = computeBalances(participants, expenses);
+function settlementHtml(participants, expenses, payments, name, canEdit) {
+  const bal = computeBalances(participants, expenses, payments);
   const tr = settle(bal);
   const cur = [...new Set(expenses.map((e) => e.currency))];
   return `
-    <p class="settle-note">Учтено расходов: ${expenses.length}, валют: ${cur.length} (${cur.join(', ')}). Всё пересчитано в USD по курсу на момент оплаты. Переводов нужно: ${tr.length}.</p>
+    <p class="settle-note">Учтено расходов: ${expenses.length}, валют: ${cur.length} (${cur.join(', ')})${payments.length ? `, уже сделанных переводов: ${payments.length}` : ''}. Всё пересчитано в USD по курсу на момент оплаты. Переводов осталось: ${tr.length}.</p>
     ${tr.length ? `<ol class="transfers">${tr.map((t) => `<li><span class="who">${avatar(t.from, name)}${h(name[t.from])}</span>
         <span class="arrow" aria-label="платит">→</span><span class="who">${avatar(t.to, name)}${h(name[t.to])}</span>
-        <span class="amt">${fmt(t.cents / 100)}</span></li>`).join('')}</ol>`
+        <span class="amt">${fmt(t.cents / 100)}</span>
+        ${canEdit ? `<button class="btn btn-ghost btn-sm" type="button" data-pay-from="${t.from}" data-pay-to="${t.to}" data-pay-cents="${t.cents}">Отметить перевод</button>` : ''}</li>`).join('')}</ol>`
       : '<p>Все в расчёте — никто никому не должен.</p>'}
     <details><summary>Баланс каждого участника</summary>
       <ul class="balances">${participants.map((p) => {
@@ -420,8 +424,51 @@ function settlementHtml(participants, expenses, name) {
     </details>`;
 }
 
+function paymentsHtml(participants, payments, name, canEdit) {
+  const opts = participants.map((p) => `<option value="${p.id}">${h(p.name)}</option>`).join('');
+  return `
+    <section class="card" id="payments">
+      <h2>Переводы между участниками <span class="muted">(${payments.length})</span></h2>
+      <p class="card-sub">Если кто-то уже вернул деньги, отметьте перевод — долг уменьшится. Переводы не считаются расходами поездки и не влияют на план.</p>
+      ${payments.length ? `<ul class="expenses">${payments.map((p) => `<li>
+          <div class="cat-ico" aria-hidden="true">💸</div>
+          <div class="exp-main"><b>${h(name[p.from_id] || '?')} → ${h(name[p.to_id] || '?')}</b>
+            <span class="sub">${new Date(p.created_at).toLocaleDateString('ru-RU')}</span></div>
+          <div class="exp-sum"><b>${fmt(p.amount_base)}</b></div>
+          ${canEdit ? `<button class="icon-btn" data-del-pay="${p.id}" type="button" aria-label="Удалить перевод ${h(name[p.from_id] || '')} → ${h(name[p.to_id] || '')}">✕</button>` : ''}
+        </li>`).join('')}</ul>` : '<p class="empty-note">Переводов пока нет.</p>'}
+      ${canEdit ? `
+      <form id="pay-form" novalidate>
+        <div class="grid-3">
+          <label>Кто перевёл
+            <select name="from_id"><option value="">— выберите —</option>${opts}</select>
+            <span class="field-error" data-err="from_id"></span></label>
+          <label>Кому
+            <select name="to_id"><option value="">— выберите —</option>${opts}</select>
+            <span class="field-error" data-err="to_id"></span></label>
+          <label>Сумма, USD
+            <input name="amount" inputmode="decimal" placeholder="0">
+            <span class="field-error" data-err="amount"></span></label>
+        </div>
+        <p class="form-error" role="alert" hidden></p>
+        <button class="btn btn-ghost btn-block-sm" type="submit">Записать перевод</button>
+      </form>` : ''}
+    </section>`;
+}
+
+async function savePayment(token, value) {
+  if (!state.payReqId) state.payReqId = newId();
+  const res = await rpc('add_payment', {
+    p_token: token, p_request_id: state.payReqId, p_from: value.from_id, p_to: value.to_id,
+    p_amount: value.amount, p_session: sessionId(),
+  }, { mutation: true });
+  state.payReqId = null;
+  return res;
+}
+
 function bindTrip() {
-  const { participants, expenses, trip, plan } = state.data;
+  const { participants, expenses, payments, trip, plan } = state.data;
+  const name = Object.fromEntries(participants.map((p) => [p.id, p.name]));
   const token = state.token;
 
   // --- форма расхода
@@ -543,15 +590,79 @@ function bindTrip() {
   // --- расчёт
   document.getElementById('settle-btn').addEventListener('click', () => {
     state.showSettlement = true;
-    const name = Object.fromEntries(participants.map((p) => [p.id, p.name]));
-    document.getElementById('settlement').innerHTML = settlementHtml(participants, expenses, name);
+    document.getElementById('settlement').innerHTML = settlementHtml(participants, expenses, payments, name, state.data.role === 'edit');
     document.getElementById('settle-btn').textContent = 'Пересчитать';
-    const n = settle(computeBalances(participants, expenses)).length;
+    const n = settle(computeBalances(participants, expenses, payments)).length;
     track('settlement_viewed', token, {
-      transfers: n, expenses: expenses.length,
+      transfers: n, expenses: expenses.length, payments: payments.length,
       currencies: new Set(expenses.map((x) => x.currency)).size,
     });
   });
+
+  // --- «Отметить перевод» прямо из расчёта (кнопки появляются после перерисовки, поэтому делегирование)
+  document.getElementById('settlement').addEventListener('click', async (ev) => {
+    const btn = ev.target.closest('[data-pay-from]');
+    if (!btn) return;
+    const value = { from_id: btn.dataset.payFrom, to_id: btn.dataset.payTo, amount: Number(btn.dataset.payCents) / 100 };
+    const ok = await confirmDialog(`Отметить перевод: ${name[value.from_id]} → ${name[value.to_id]}, ${fmt(value.amount)}? Долг уменьшится на эту сумму. Перевод можно будет удалить.`, 'Отметить');
+    if (!ok) return;
+    state.payReqId = null;
+    await withBusy(btn, 'Сохраняем…', async () => {
+      try {
+        const res = await savePayment(token, value);
+        toast(res.duplicate ? 'Этот перевод уже был сохранён — дубль не создан' : 'Перевод отмечен, долги пересчитаны');
+        await openTrip(token, { silent: true });
+      } catch (err) {
+        toast(err.message, 'error');
+        if (err.code === 'FORBIDDEN') track('view_only_blocked', token, { action: 'add_payment' });
+      }
+    });
+  });
+
+  // --- форма перевода на произвольную сумму (например, вернули часть долга)
+  const payForm = document.getElementById('pay-form');
+  if (payForm) {
+    payForm.addEventListener('input', () => { state.payReqId = null; });
+    payForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(payForm);
+      const { errors, value } = validatePayment({ from_id: fd.get('from_id'), to_id: fd.get('to_id'), amount: fd.get('amount') }, participants);
+      setErrors(payForm, errors);
+      formError(payForm, '');
+      if (Object.keys(errors).length) {
+        track('validation_error', token, { form: 'payment', fields: Object.keys(errors) });
+        return;
+      }
+      const btn = payForm.querySelector('button[type="submit"]');
+      await withBusy(btn, 'Сохраняем…', async () => {
+        try {
+          const res = await savePayment(token, value);
+          toast(res.duplicate ? 'Этот перевод уже был сохранён — дубль не создан' : `Перевод ${name[value.from_id]} → ${name[value.to_id]} сохранён`);
+          await openTrip(token, { silent: true });
+        } catch (err) {
+          formError(payForm, err.message);
+          if (err.code === 'FORBIDDEN') track('view_only_blocked', token, { action: 'add_payment' });
+        }
+      });
+    });
+  }
+
+  // --- удаление перевода
+  app.querySelectorAll('[data-del-pay]').forEach((btn) => btn.addEventListener('click', async () => {
+    const p = payments.find((x) => x.id === btn.dataset.delPay);
+    const ok = await confirmDialog(`Удалить перевод ${name[p.from_id]} → ${name[p.to_id]} на ${fmt(p.amount_base)}? Долг снова появится в расчёте.`, 'Удалить', true);
+    if (!ok) return;
+    await withBusy(btn, '…', async () => {
+      try {
+        await rpc('delete_payment', { p_token: token, p_payment_id: p.id, p_session: sessionId() }, { mutation: true });
+        toast('Перевод удалён');
+      } catch (err) {
+        toast(err.message, 'error');
+        if (err.code === 'FORBIDDEN') track('view_only_blocked', token, { action: 'delete_payment' });
+      }
+      await openTrip(token, { silent: true });
+    });
+  }));
 
   // --- копирование ссылок
   app.querySelectorAll('[data-copy]').forEach((btn) => btn.addEventListener('click', async () => {

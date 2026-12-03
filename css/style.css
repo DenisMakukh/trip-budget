@@ -194,6 +194,8 @@ label.check input:checked::after, .chip input:checked::after { content: ""; widt
 .transfers li { display: flex; align-items: center; gap: 14px; background: var(--fill-2); border-radius: 16px; padding: 14px 18px; font-size: 17px; }
 .transfers .arrow { color: var(--muted); }
 .transfers .amt { margin-left: auto; font-weight: 700; font-variant-numeric: tabular-nums; }
+.transfers [data-pay-from] { flex: none; }
+#pay-form { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--hair); }
 .avatar { width: 32px; height: 32px; border-radius: 50%; color: #fff; display: inline-grid; place-items: center; font-weight: 600; font-size: 14px; flex: none; }
 .who { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; }
 .balances { list-style: none; padding: 0; margin: 12px 0 0; display: grid; gap: 8px; }
@@ -301,6 +303,7 @@ td code { font-size: 12px; word-break: break-all; color: var(--ink-2); }
   .copy-row { flex-direction: column; align-items: stretch; }
   .hero-cta .btn, .btn-block-sm { width: 100%; }
   .transfers li { flex-wrap: wrap; font-size: 15px; }
+  .transfers [data-pay-from] { width: 100%; }
 }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
 .card, .stats, .features { scroll-margin-top: 72px; }
