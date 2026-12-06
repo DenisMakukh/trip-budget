@@ -38,7 +38,9 @@ export function parseNum(raw) {
 // Сначала считаем точные (дробные) центы, а до целых округляем только итог.
 // Так ошибка у каждого не больше 1 цента и не накапливается от расхода к расходу,
 // а сумма балансов всегда ровно 0.
-export function computeBalances(participants, expenses) {
+// payments — уже сделанные переводы между участниками: «from перевёл to N USD».
+// Перевод уменьшает долг from и то, что должны to; это не расход поездки.
+export function computeBalances(participants, expenses, payments = []) {
   const raw = new Map(participants.map((p) => [p.id, 0]));
   for (const e of expenses) {
     const ids = (e.split_among || []).filter((id) => raw.has(id));
@@ -56,6 +58,14 @@ export function computeBalances(participants, expenses) {
     const step = diff > 0 ? -1 : 1;
     bal.set(ids[i], bal.get(ids[i]) + step);
     diff += step;
+  }
+  // Переводы — целые центы, поэтому прибавляем их уже после округления:
+  // так перевод меняет баланс только двух своих участников, ровно на свою сумму.
+  for (const p of payments) {
+    if (!bal.has(p.from_id) || !bal.has(p.to_id) || p.from_id === p.to_id) continue;
+    const c = toCents(p.amount_base);
+    bal.set(p.from_id, bal.get(p.from_id) + c);
+    bal.set(p.to_id, bal.get(p.to_id) - c);
   }
   return bal;
 }
@@ -114,6 +124,42 @@ export function validateExpense(f, participants) {
   const split = (f.split || []).filter((id) => ids.has(id));
   if (!split.length) errors.split = 'Отметьте хотя бы одного участника';
   return { errors, value: { title, category: f.category, amount, currency: f.currency, rate, paid_by: f.paid_by, split } };
+}
+
+/** Проверка формы перевода между участниками. rate — сколько единиц валюты за 1 USD. */
+export function validatePayment(f, participants) {
+  const errors = {};
+  const ids = new Set(participants.map((p) => p.id));
+  if (!ids.has(f.from_id)) errors.from_id = 'Выберите, кто перевёл';
+  if (!ids.has(f.to_id)) errors.to_id = 'Выберите, кому';
+  else if (f.from_id === f.to_id) errors.to_id = 'Нельзя перевести самому себе';
+  const currency = f.currency || BASE;
+  if (!CURRENCIES.includes(currency)) errors.currency = 'Выберите валюту';
+  const amount = parseNum(f.amount);
+  if (String(f.amount ?? '').trim() === '') errors.amount = 'Введите сумму';
+  else if (!(round2(amount) > 0)) errors.amount = 'Сумма должна быть положительным числом';
+  else if (amount > 1e10) errors.amount = 'Слишком большая сумма';
+  const rate = currency === BASE ? 1 : parseNum(f.rate);
+  if (!(rate > 0)) errors.rate = 'Курс должен быть положительным числом';
+  if (!errors.amount && !errors.rate && toBase(amount, rate) <= 0) errors.amount = 'В USD получается меньше цента';
+  return { errors, value: { from_id: f.from_id, to_id: f.to_id, currency, amount: round2(amount), rate } };
+}
+
+/** Калькулятор: сколько нужно перевести в валюте, чтобы закрыть долг debtUsd. */
+export function debtInCurrency(debtUsd, rate) {
+  return round2(Number(debtUsd) * Number(rate));
+}
+
+/**
+ * Сумма перевода в USD. Если она отличается от долга не больше чем на 1 цент,
+ * считаем, что долг закрыт целиком, и берём точную сумму долга: иначе после
+ * округления курса (например, EUR 0,87) остался бы долг в 0,01 USD.
+ * Сервер применяет то же правило.
+ */
+export function paymentBase(amount, rate, debtUsd = null) {
+  const exact = Number(amount) / Number(rate);
+  if (debtUsd != null && Math.abs(exact - Number(debtUsd)) <= 0.01) return round2(debtUsd);
+  return round2(exact);
 }
 
 /** Проверка формы новой поездки. */

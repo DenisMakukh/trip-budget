@@ -61,6 +61,16 @@ const METRICS = [
     detail: (m) => `${m.trips_over_plan} из ${plural(m.trips_with_plan, 'поездки', 'поездок', 'поездок')} с планом`,
   },
   {
+    name: 'Отмечают переводы',
+    value: (m) => pct(m.trips_with_payment ?? 0, m.trips_with_settlement),
+    what: 'Пользуются ли группы закрытием долгов в сервисе: после расчёта отмечают, что деньги уже переведены.',
+    how: 'Поездки, где смотрели расчёт и отметили хотя бы один перевод / поездки, где смотрели расчёт долгов.',
+    src: 'events: payment_added − payment_deleted; таблица payments.',
+    detail: (m) => `${m.trips_with_payment ?? 0} из ${plural(m.trips_with_settlement, 'поездки', 'поездок', 'поездок')} с расчётом`,
+    recon: (m) => [(m.payments_added_events ?? 0) - (m.payments_deleted_events ?? 0), m.payments_table ?? 0],
+    unit: 'переводов',
+  },
+  {
     name: 'Ошибки сохранения',
     value: (m) => pct(m.save_failed, m.expenses_added_events + m.save_failed),
     what: 'Надёжность: как часто пользователь не смог сохранить расход.',

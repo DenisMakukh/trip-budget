@@ -57,12 +57,57 @@ create table if not exists public.events (
   event_type  text not null check (event_type in (
                 'trip_created','trip_opened','expense_added','expense_deleted',
                 'plan_updated','settlement_viewed','expense_add_failed',
-                'validation_error','duplicate_blocked','view_only_blocked')),
+                'validation_error','duplicate_blocked','view_only_blocked',
+                'payment_added','payment_deleted')),
   props       jsonb not null default '{}'::jsonb,
   is_demo     boolean not null default false,
   created_at  timestamptz not null default now()
 );
 create index if not exists events_type_idx on public.events(event_type, is_demo);
+
+-- Переводы между участниками («Артём перевёл Денису 50 USD»): уменьшают долг,
+-- но не считаются расходом поездки и не влияют на план/факт.
+create table if not exists public.payments (
+  id                uuid primary key default gen_random_uuid(),
+  trip_id           uuid not null references public.trips(id) on delete cascade,
+  client_request_id uuid not null unique,              -- защита от повторной отправки
+  from_id           uuid not null references public.participants(id),  -- кто перевёл
+  to_id             uuid not null references public.participants(id),  -- кому
+  currency          text not null default 'USD' check (currency in ('USD','UZS','TRY','EUR','RUB')),
+  amount            numeric(14,2) not null check (amount > 0),         -- сумма в валюте перевода
+  rate_to_base      numeric(18,6) not null default 1 check (rate_to_base > 0), -- сколько единиц валюты за 1 USD
+  amount_base       numeric(14,2) not null check (amount_base > 0),    -- сумма в USD, по ней считаются долги
+  is_demo           boolean not null default false,
+  created_at        timestamptz not null default now(),
+  check (from_id <> to_id)
+);
+create index if not exists payments_trip_idx on public.payments(trip_id);
+
+-- Миграция для базы, где payments уже создана первой версией (только USD).
+alter table public.payments add column if not exists currency text not null default 'USD'
+  check (currency in ('USD','UZS','TRY','EUR','RUB'));
+alter table public.payments add column if not exists amount numeric(14,2);
+alter table public.payments add column if not exists rate_to_base numeric(18,6) not null default 1
+  check (rate_to_base > 0);
+update public.payments set amount = amount_base where amount is null;
+alter table public.payments alter column amount set not null;
+
+-- Миграция для уже созданной базы: в events добавились типы payment_added / payment_deleted.
+-- Снимаем все старые проверки event_type, как бы они ни назывались, и ставим новую.
+do $$
+declare c text;
+begin
+  for c in select conname from pg_constraint
+           where conrelid = 'public.events'::regclass and contype = 'c'
+             and pg_get_constraintdef(oid) like '%event_type%' loop
+    execute format('alter table public.events drop constraint %I', c);
+  end loop;
+end $$;
+alter table public.events add constraint events_event_type_check check (event_type in (
+  'trip_created','trip_opened','expense_added','expense_deleted',
+  'plan_updated','settlement_viewed','expense_add_failed',
+  'validation_error','duplicate_blocked','view_only_blocked',
+  'payment_added','payment_deleted'));
 
 -- ---------- Права доступа ---------------------------------------------
 -- Прямой доступ к таблицам закрыт: RLS включён, политик для anon нет.
@@ -74,9 +119,10 @@ alter table public.participants enable row level security;
 alter table public.budget_plan  enable row level security;
 alter table public.expenses     enable row level security;
 alter table public.events       enable row level security;
+alter table public.payments     enable row level security;
 
 revoke all on public.trips, public.participants, public.budget_plan,
-              public.expenses, public.events from anon, authenticated;
+              public.expenses, public.events, public.payments from anon, authenticated;
 
 -- ---------- Вспомогательная функция -----------------------------------
 
@@ -179,7 +225,10 @@ begin
     'expenses', coalesce((select json_agg(row_to_json(e) order by e.created_at desc)
                           from (select id, title, category, amount, currency, rate_to_base, amount_base,
                                        paid_by, split_among, created_at
-                                from expenses where trip_id = r.trip_id) e), '[]'::json)
+                                from expenses where trip_id = r.trip_id) e), '[]'::json),
+    'payments', coalesce((select json_agg(row_to_json(x) order by x.created_at desc)
+                          from (select id, from_id, to_id, currency, amount, rate_to_base, amount_base, created_at
+                                from payments where trip_id = r.trip_id) x), '[]'::json)
   );
 end $$;
 
@@ -279,6 +328,86 @@ begin
   return json_build_object('deleted', v_exp.id);
 end $$;
 
+-- ---------- Перевод между участниками -----------------------------------
+
+-- Старая версия (только USD) заменяется версией с валютой и курсом.
+drop function if exists public.add_payment(uuid, uuid, uuid, uuid, numeric, text);
+
+-- p_amount — сумма в валюте p_currency, p_rate — сколько единиц валюты за 1 USD.
+-- p_amount_base (необязательно): точная сумма в USD, когда перевод закрывает долг целиком.
+-- Принимается, только если отличается от p_amount / p_rate не больше чем на 1 цент;
+-- иначе сервер считает сам. Это нужно, чтобы после округления не оставался долг в 0,01 USD.
+create or replace function public.add_payment(
+  p_token uuid, p_request_id uuid, p_from uuid, p_to uuid, p_amount numeric,
+  p_currency text default 'USD', p_rate numeric default 1, p_amount_base numeric default null,
+  p_session text default null)
+returns json language plpgsql security definer set search_path = public as $$
+declare r record; v_pay payments; v_rate numeric := p_rate; v_base numeric;
+begin
+  select * into r from _trip_role(p_token);
+  if r.trip_id is null then raise exception 'TRIP_NOT_FOUND'; end if;
+  if r.role <> 'edit' then raise exception 'FORBIDDEN'; end if;
+
+  -- повторная отправка той же формы
+  select * into v_pay from payments where client_request_id = p_request_id;
+  if found then
+    insert into events(trip_id, session_id, event_type, props, is_demo)
+    values (r.trip_id, p_session, 'duplicate_blocked', '{"form":"payment"}', r.is_demo);
+    return json_build_object('duplicate', true, 'payment', row_to_json(v_pay));
+  end if;
+
+  if not exists (select 1 from participants where id = p_from and trip_id = r.trip_id) then
+    raise exception 'INVALID:Выберите, кто перевёл'; end if;
+  if not exists (select 1 from participants where id = p_to and trip_id = r.trip_id) then
+    raise exception 'INVALID:Выберите, кому перевели'; end if;
+  if p_from = p_to then raise exception 'INVALID:Нельзя перевести самому себе'; end if;
+  if p_amount is null or round(p_amount, 2) <= 0 then raise exception 'INVALID:Сумма должна быть больше нуля'; end if;
+  if p_amount > 10000000000 then raise exception 'INVALID:Слишком большая сумма'; end if;
+  if p_currency is null or p_currency not in ('USD','UZS','TRY','EUR','RUB') then
+    raise exception 'INVALID:Выберите валюту'; end if;
+  if p_currency = r.base then v_rate := 1; end if;
+  if v_rate is null or v_rate <= 0 then raise exception 'INVALID:Курс должен быть больше нуля'; end if;
+  v_base := round(round(p_amount, 2) / v_rate, 2);
+  if p_amount_base is not null and abs(p_amount_base - round(p_amount, 2) / v_rate) <= 0.01 then
+    v_base := round(p_amount_base, 2);
+  end if;
+  if v_base <= 0 then raise exception 'INVALID:Сумма в USD получается меньше цента'; end if;
+  if v_base > 100000000 then raise exception 'INVALID:Слишком большая сумма'; end if;
+
+  begin
+    insert into payments(trip_id, client_request_id, from_id, to_id, currency, amount, rate_to_base, amount_base, is_demo)
+    values (r.trip_id, p_request_id, p_from, p_to, p_currency, round(p_amount, 2), v_rate, v_base, r.is_demo)
+    returning * into v_pay;
+  exception when unique_violation then
+    select * into v_pay from payments where client_request_id = p_request_id;
+    return json_build_object('duplicate', true, 'payment', row_to_json(v_pay));
+  end;
+
+  insert into events(trip_id, session_id, event_type, props, is_demo)
+  values (r.trip_id, p_session, 'payment_added',
+          jsonb_build_object('payment_id', v_pay.id, 'amount_base', v_pay.amount_base,
+                             'currency', v_pay.currency, 'foreign', v_pay.currency <> r.base), r.is_demo);
+
+  return json_build_object('duplicate', false, 'payment', row_to_json(v_pay));
+end $$;
+
+create or replace function public.delete_payment(p_token uuid, p_payment_id uuid, p_session text default null)
+returns json language plpgsql security definer set search_path = public as $$
+declare r record; v_pay payments;
+begin
+  select * into r from _trip_role(p_token);
+  if r.trip_id is null then raise exception 'TRIP_NOT_FOUND'; end if;
+  if r.role <> 'edit' then raise exception 'FORBIDDEN'; end if;
+
+  delete from payments where id = p_payment_id and trip_id = r.trip_id returning * into v_pay;
+  if not found then raise exception 'NOT_FOUND'; end if;
+
+  insert into events(trip_id, session_id, event_type, props, is_demo)
+  values (r.trip_id, p_session, 'payment_deleted',
+          jsonb_build_object('payment_id', v_pay.id, 'amount_base', v_pay.amount_base), r.is_demo);
+  return json_build_object('deleted', v_pay.id);
+end $$;
+
 -- ---------- Изменение плана бюджета ------------------------------------
 
 create or replace function public.update_plan(p_token uuid, p_plan jsonb, p_session text default null)
@@ -334,7 +463,8 @@ returns json language sql stable security definer set search_path = public as $$
               from expenses e join trips t on t.id = e.trip_id
               where p_demo is null or e.is_demo = p_demo),
        fact as (select trip_id, category, sum(amount_base) s from ex group by trip_id, category),
-       planned as (select b.* from budget_plan b join tr on tr.id = b.trip_id)
+       planned as (select b.* from budget_plan b join tr on tr.id = b.trip_id),
+       pay as (select * from payments where p_demo is null or is_demo = p_demo)
   select json_build_object(
     'generated_at',            now(),
     'trips_created_events',    (select count(*) from ev where event_type = 'trip_created'),
@@ -360,6 +490,11 @@ returns json language sql stable security definer set search_path = public as $$
     'validation_errors',       (select count(*) from ev where event_type = 'validation_error'),
     'duplicates_blocked',      (select count(*) from ev where event_type = 'duplicate_blocked'),
     'view_only_blocked',       (select count(*) from ev where event_type = 'view_only_blocked'),
+    'payments_added_events',   (select count(*) from ev where event_type = 'payment_added'),
+    'payments_deleted_events', (select count(*) from ev where event_type = 'payment_deleted'),
+    'payments_table',          (select count(*) from pay),
+    'trips_with_payment',      (select count(distinct pay.trip_id) from pay
+                                 where pay.trip_id in (select ev.trip_id from ev where event_type = 'settlement_viewed')),
     'currencies',              coalesce((select json_object_agg(currency, c)
                                          from (select currency, count(*) c from ex group by currency) s), '{}'::json),
     'events_by_type',          coalesce((select json_object_agg(event_type, c)
@@ -383,6 +518,8 @@ grant execute on function public.create_trip(text, text[], jsonb, boolean, text)
 grant execute on function public.get_trip(uuid)                                                          to anon, authenticated;
 grant execute on function public.add_expense(uuid, uuid, text, text, numeric, text, numeric, uuid, uuid[], text) to anon, authenticated;
 grant execute on function public.delete_expense(uuid, uuid, text)                                        to anon, authenticated;
+grant execute on function public.add_payment(uuid, uuid, uuid, uuid, numeric, text, numeric, numeric, text) to anon, authenticated;
+grant execute on function public.delete_payment(uuid, uuid, text)                                        to anon, authenticated;
 grant execute on function public.update_plan(uuid, jsonb, text)                                          to anon, authenticated;
 grant execute on function public.log_event(text, uuid, jsonb, text)                                      to anon, authenticated;
 grant execute on function public.get_metrics(boolean)                                                    to anon, authenticated;
