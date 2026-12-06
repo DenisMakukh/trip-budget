@@ -629,7 +629,19 @@ function bindTrip() {
     const rateField = payForm.querySelector('.rate-field');
     const preview = payForm.querySelector('.preview');
     // Пока сумму не правили руками, она считается калькулятором из долга и курса.
+    // Как только человек начал менять сумму (даже стёр её целиком), калькулятор её не трогает;
+    // вернуть сумму долга можно ссылкой «подставить сумму долга» под формой.
     let amountAuto = true;
+
+    // В «Кому» нет того, кто выбран в «Кто перевёл»: перевести самому себе нельзя.
+    const allPeople = [...el('to_id').options].filter((o) => o.value).map((o) => ({ id: o.value, label: o.textContent }));
+    const syncTo = () => {
+      const from = el('from_id').value;
+      const keep = el('to_id').value !== from ? el('to_id').value : '';
+      el('to_id').innerHTML = '<option value="">— выберите —</option>'
+        + allPeople.filter((p) => p.id !== from).map((p) => `<option value="${p.id}">${h(p.label)}</option>`).join('');
+      el('to_id').value = keep;
+    };
 
     const read = () => ({
       from_id: el('from_id').value, to_id: el('to_id').value, currency: el('currency').value,
@@ -642,6 +654,9 @@ function bindTrip() {
       if (amountAuto && debt != null && rate > 0) el('amount').value = numRu(debtInCurrency(debt, rate));
       const amount = parseNum(el('amount').value);
       const parts = [];
+      const fillLink = debt != null && rate > 0 && !amountAuto
+        && el('amount').value !== numRu(debtInCurrency(debt, rate))
+        ? '<button type="button" class="link" data-fill-debt>подставить сумму долга</button>' : '';
       if (amount > 0 && rate > 0) {
         const base = paymentBase(amount, rate, debt);
         if (f.currency !== BASE) parts.push(`≈ <b>${fmt(base)}</b>`);
@@ -654,8 +669,15 @@ function bindTrip() {
       } else if (debt != null) {
         parts.push(`долг ${h(name[f.from_id])} → ${h(name[f.to_id])}: <b>${fmt(debt)}</b>${f.currency !== BASE && rate > 0 ? ` = <b>${fmt(debtInCurrency(debt, rate), f.currency)}</b>` : ''}`);
       }
+      if (fillLink) parts.push(fillLink);
       preview.innerHTML = parts.join(' · ');
     };
+    preview.addEventListener('click', (ev) => {
+      if (!ev.target.closest('[data-fill-debt]')) return;
+      amountAuto = true;
+      recalc();
+      el('amount').focus();
+    });
     const onCurrency = () => {
       const isBase = el('currency').value === BASE;
       rateField.hidden = isBase;
@@ -664,14 +686,16 @@ function bindTrip() {
       recalc();
     };
     el('currency').addEventListener('change', onCurrency);
-    el('from_id').addEventListener('change', () => { amountAuto = true; recalc(); });
-    el('to_id').addEventListener('change', () => { amountAuto = true; recalc(); });
+    // Сменили людей: если сумму ещё не вводили руками, калькулятор подставит долг новой пары.
+    const onPeople = () => { if (el('amount').value.trim() === '') amountAuto = true; recalc(); };
+    el('from_id').addEventListener('change', () => { syncTo(); onPeople(); });
+    el('to_id').addEventListener('change', onPeople);
     el('rate').addEventListener('input', recalc);
-    el('amount').addEventListener('input', () => { amountAuto = el('amount').value.trim() === ''; recalc(); });
+    el('amount').addEventListener('input', () => { amountAuto = false; recalc(); });
     payForm.addEventListener('input', () => { state.payReqId = null; });
 
     fillPayForm = (from, to) => {
-      el('from_id').value = from; el('to_id').value = to;
+      el('from_id').value = from; syncTo(); el('to_id').value = to;
       amountAuto = true;
       setErrors(payForm, {}); formError(payForm, '');
       recalc();
