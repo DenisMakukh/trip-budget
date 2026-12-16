@@ -315,6 +315,8 @@ td code { font-size: 12px; word-break: break-all; color: var(--ink-2); }
 .tg-title { font-weight: 600; }
 .tg-actions { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .tg-status { margin: 12px 0 0; font-size: 15px; }
+.tg-chat { margin: 10px 0 0; font-size: 15px; line-height: 1.5; }
+.tg-chat .link { font-size: inherit; padding: 0; }
 .tg-ok { color: var(--green); }
 .tg-bad { color: var(--red); }
 .spinner-sm { display: inline-block; width: 14px; height: 14px; border-width: 2px; vertical-align: -2px; margin: 0 6px 0 0; }

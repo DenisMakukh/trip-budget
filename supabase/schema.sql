@@ -61,7 +61,7 @@ create table if not exists public.events (
                 'plan_updated','settlement_viewed','expense_add_failed',
                 'validation_error','duplicate_blocked','view_only_blocked',
                 'payment_added','payment_deleted',
-                'telegram_requested','telegram_sent','telegram_failed')),
+                'telegram_requested','telegram_sent','telegram_failed','telegram_linked')),
   props       jsonb not null default '{}'::jsonb,
   is_demo     boolean not null default false,
   created_at  timestamptz not null default now()
@@ -116,6 +116,25 @@ create table if not exists public.telegram_log (
   sent_at       timestamptz
 );
 create index if not exists telegram_log_trip_idx on public.telegram_log(trip_id, id desc);
+-- куда ушло сообщение (null — тестовый чат команды из Vault, для учебных поездок)
+alter table public.telegram_log add column if not exists chat_id text;
+
+-- Свой Telegram-чат у каждой поездки: пользователь добавляет бота в группу по ссылке
+-- t.me/<бот>?startgroup=<код>, бот получает «/start <код>», сервер запоминает чат.
+alter table public.trips add column if not exists tg_chat_id          text;
+alter table public.trips add column if not exists tg_chat_title       text;
+alter table public.trips add column if not exists tg_link_code        text;
+alter table public.trips add column if not exists tg_link_started_at  timestamptz;
+create unique index if not exists trips_tg_link_code_idx on public.trips(tg_link_code) where tg_link_code is not null;
+
+-- Состояние чтения входящих сообщений бота (getUpdates): одна строка.
+create table if not exists public.telegram_poll (
+  id           int primary key default 1 check (id = 1),
+  next_offset  bigint not null default 0,
+  request_id   bigint,
+  requested_at timestamptz
+);
+insert into public.telegram_poll(id) values (1) on conflict do nothing;
 
 -- Миграция для уже созданной базы: в events добавились типы payment_added / payment_deleted.
 -- Снимаем все старые проверки event_type, как бы они ни назывались, и ставим новую.
@@ -133,7 +152,7 @@ alter table public.events add constraint events_event_type_check check (event_ty
   'plan_updated','settlement_viewed','expense_add_failed',
   'validation_error','duplicate_blocked','view_only_blocked',
   'payment_added','payment_deleted',
-  'telegram_requested','telegram_sent','telegram_failed'));
+  'telegram_requested','telegram_sent','telegram_failed','telegram_linked'));
 
 -- ---------- Права доступа ---------------------------------------------
 -- Прямой доступ к таблицам закрыт: RLS включён, политик для anon нет.
@@ -147,9 +166,11 @@ alter table public.expenses     enable row level security;
 alter table public.events       enable row level security;
 alter table public.payments     enable row level security;
 alter table public.telegram_log enable row level security;
+alter table public.telegram_poll enable row level security;
 
 revoke all on public.trips, public.participants, public.budget_plan,
-              public.expenses, public.events, public.payments, public.telegram_log from anon, authenticated;
+              public.expenses, public.events, public.payments, public.telegram_log,
+              public.telegram_poll from anon, authenticated;
 
 -- ---------- Вспомогательная функция -----------------------------------
 
@@ -543,7 +564,8 @@ $$;
 -- ---------- Интеграция с Telegram: итог долгов в чат --------------------
 -- Настройки хранятся в Supabase Vault (Project Settings → Vault), не в коде:
 --   telegram_bot_token — токен бота от @BotFather
---   telegram_chat_id   — id чата, куда бот пишет (тестовый чат команды)
+--   telegram_chat_id   — id тестового чата команды (для учебных поездок без своего чата)
+-- Свой чат поездка подключает сама: telegram_link_start → бот в группе → telegram_chat.
 -- Процесс: кнопка в поездке → проверка прав и долгов → запись в журнал (pending)
 --          → HTTP-запрос sendMessage через pg_net → проверка ответа (sent / failed).
 
@@ -565,15 +587,15 @@ $$;
 create or replace function public._tg_fire(p_id bigint, p_test_error boolean)
 returns void language plpgsql security definer set search_path = public as $$
 declare v_token text := _tg_setting('telegram_bot_token');
-        v_chat  text := _tg_setting('telegram_chat_id');
-        v_text  text; v_req bigint;
+        v_chat  text; v_text text; v_req bigint;
 begin
+  select text, chat_id into v_text, v_chat from telegram_log where id = p_id;
+  v_chat := coalesce(v_chat, _tg_setting('telegram_chat_id'));
   if v_token is null or v_chat is null then
     raise exception 'TG_NOT_CONFIGURED';
   end if;
   -- учебная проверка ошибки: несуществующий чат, Telegram честно ответит ошибкой
   if p_test_error then v_chat := '0'; end if;
-  select text into v_text from telegram_log where id = p_id;
   v_req := net.http_post(
     url := 'https://api.telegram.org/bot' || v_token || '/sendMessage',
     body := jsonb_build_object('chat_id', v_chat, 'text', v_text, 'disable_web_page_preview', true),
@@ -604,6 +626,13 @@ begin
       else
         update telegram_log set status = 'failed', updated_at = now(),
                error = coalesce(v_body->>'description', 'HTTP ' || r.status_code) where id = p_id;
+        -- группу превратили в супергруппу: у чата новый id, запоминаем его для повтора
+        if v_body #>> '{parameters,migrate_to_chat_id}' is not null and l.chat_id is not null then
+          update trips set tg_chat_id = v_body #>> '{parameters,migrate_to_chat_id}'
+          where id = l.trip_id and tg_chat_id = l.chat_id;
+          update telegram_log set chat_id = v_body #>> '{parameters,migrate_to_chat_id}',
+                 error = error || ' — id чата обновлён, нажмите «Повторить»' where id = p_id;
+        end if;
       end if;
       select * into l from telegram_log where id = p_id;
       insert into events(trip_id, event_type, props, is_demo)
@@ -633,11 +662,15 @@ create or replace function public.telegram_send(
   p_token uuid, p_transfers jsonb, p_test_error boolean default false, p_session text default null)
 returns json language plpgsql security definer set search_path = public as $$
 declare r record; t trips; l telegram_log; v_key text; v_text text; v_line text;
-        v_canon jsonb; v_bad int; v_payments int;
+        v_canon jsonb; v_bad int; v_payments int; v_chat text;
 begin
   select * into r from _trip_role(p_token);
   if r.trip_id is null then raise exception 'TRIP_NOT_FOUND'; end if;
   if r.role <> 'edit' then raise exception 'FORBIDDEN'; end if;
+  -- куда отправлять: свой чат поездки; учебная поездка без своего чата — тестовый чат команды
+  select * into t from trips where id = r.trip_id;
+  v_chat := t.tg_chat_id;
+  if v_chat is null and not r.is_demo then raise exception 'TG_NO_CHAT'; end if;
   if coalesce(p_test_error, false) and not r.is_demo then
     raise exception 'INVALID:Проверку ошибки можно запускать только на учебной поездке';
   end if;
@@ -682,7 +715,8 @@ begin
   select coalesce(jsonb_agg(jsonb_build_object('from', x->>'from', 'to', x->>'to', 'cents', (x->>'cents')::bigint)
                             order by x->>'from', x->>'to'), '[]'::jsonb)
   into v_canon from jsonb_array_elements(p_transfers) x;
-  v_key := md5(r.trip_id::text || ':' || v_canon::text);
+  -- тот же итог в другой чат — уже другое действие, поэтому чат входит в ключ
+  v_key := md5(r.trip_id::text || coalesce(':' || v_chat, '') || ':' || v_canon::text);
 
   select * into l from telegram_log where idem_key = v_key;
   if found then
@@ -703,7 +737,6 @@ begin
   end if;
 
   -- текст сообщения
-  select * into t from trips where id = r.trip_id;
   select count(*) into v_payments from payments where trip_id = r.trip_id;
   select string_agg('• ' || pf.name || ' → ' || pt.name || ': ' || _fmt_usd((x->>'cents')::bigint), E'\n'
                     order by (x->>'cents')::bigint desc)
@@ -717,8 +750,8 @@ begin
     || case when v_payments > 0 then E'\n\n' || 'Уже учтено переводов: ' || v_payments else '' end
     || E'\n\n' || 'Посмотреть расходы: https://denismakukh.github.io/trip-budget/#/t/' || t.view_token;
 
-  insert into telegram_log(trip_id, idem_key, status, text, transfers, is_demo, test_error)
-  values (r.trip_id, v_key, 'pending', v_text, v_canon, r.is_demo, coalesce(p_test_error, false))
+  insert into telegram_log(trip_id, idem_key, status, text, transfers, is_demo, test_error, chat_id)
+  values (r.trip_id, v_key, 'pending', v_text, v_canon, r.is_demo, coalesce(p_test_error, false), v_chat)
   returning * into l;
   perform _tg_fire(l.id, coalesce(p_test_error, false));
   insert into events(trip_id, session_id, event_type, props, is_demo)
@@ -735,11 +768,121 @@ declare r record; v_id bigint;
 begin
   select * into r from _trip_role(p_token);
   if r.trip_id is null then raise exception 'TRIP_NOT_FOUND'; end if;
-  select id into v_id from telegram_log
-  where trip_id = r.trip_id and (p_log_id is null or id = p_log_id)
-  order by id desc limit 1;
+  -- последняя отправка в чат, который подключён сейчас (после смены чата старый статус не показываем)
+  select l.id into v_id from telegram_log l join trips t on t.id = l.trip_id
+  where l.trip_id = r.trip_id
+    and (l.id = p_log_id or (p_log_id is null and l.chat_id is not distinct from t.tg_chat_id))
+  order by l.id desc limit 1;
   if v_id is null then return null; end if;
   return _tg_resolve(v_id);
+end $$;
+
+-- ---------- Свой чат поездки ------------------------------------------
+-- 1. telegram_link_start: код подключения → сайт открывает t.me/<бот>?startgroup=<код>.
+-- 2. Пользователь выбирает группу, Telegram добавляет туда бота и пишет от имени
+--    пользователя «/start@<бот> <код>».
+-- 3. telegram_chat (сайт спрашивает раз в 2 с): _tg_poll читает новые сообщения бота
+--    через getUpdates (pg_net), находит код и запоминает чат за поездкой.
+create or replace function public.telegram_link_start(p_token uuid, p_session text default null)
+returns json language plpgsql security definer set search_path = public as $$
+declare r record; v_code text;
+begin
+  select * into r from _trip_role(p_token);
+  if r.trip_id is null then raise exception 'TRIP_NOT_FOUND'; end if;
+  if r.role <> 'edit' then raise exception 'FORBIDDEN'; end if;
+  if _tg_setting('telegram_bot_token') is null then raise exception 'TG_NOT_CONFIGURED'; end if;
+  v_code := 'tb' || replace(gen_random_uuid()::text, '-', '');
+  update trips set tg_link_code = v_code, tg_link_started_at = now() where id = r.trip_id;
+  perform _tg_poll();
+  return json_build_object('code', v_code);
+end $$;
+
+create or replace function public._tg_poll()
+returns void language plpgsql security definer set search_path = public as $$
+declare s telegram_poll; resp record; v_body jsonb; u jsonb; m jsonb; v_code text; v_trip trips;
+        v_token text := _tg_setting('telegram_bot_token'); v_max bigint; v_req bigint;
+begin
+  if v_token is null then raise exception 'TG_NOT_CONFIGURED'; end if;
+  select * into s from telegram_poll where id = 1 for update;
+  if s.request_id is not null then
+    select * into resp from net._http_response where id = s.request_id;
+    if found then
+      begin v_body := resp.content::jsonb; exception when others then v_body := null; end;
+      if resp.status_code = 200 and coalesce((v_body->>'ok')::boolean, false) then
+        v_max := s.next_offset - 1;
+        for u in select * from jsonb_array_elements(v_body->'result') loop
+          v_max := greatest(v_max, (u->>'update_id')::bigint);
+          m := u->'message';
+          continue when m is null;
+          v_code := substring(m->>'text' from '^/start(?:@[A-Za-z0-9_]+)?\s+(tb[0-9a-f]{32})');
+          continue when v_code is null;
+          update trips set tg_chat_id = m #>> '{chat,id}',
+                           tg_chat_title = coalesce(m #>> '{chat,title}', m #>> '{chat,first_name}', 'Telegram-чат'),
+                           tg_link_code = null, tg_link_started_at = null
+          where tg_link_code = v_code
+          returning * into v_trip;
+          continue when not found;
+          insert into events(trip_id, event_type, props, is_demo)
+          values (v_trip.id, 'telegram_linked', jsonb_build_object('chat_type', m #>> '{chat,type}'), v_trip.is_demo);
+          perform net.http_post(
+            url := 'https://api.telegram.org/bot' || v_token || '/sendMessage',
+            body := jsonb_build_object('chat_id', v_trip.tg_chat_id, 'disable_web_page_preview', true,
+              'text', '✅ Чат подключён к поездке «' || v_trip.name || '». Сюда будут приходить итоги: кто кому сколько должен.'),
+            headers := '{"Content-Type": "application/json"}'::jsonb, timeout_milliseconds := 8000);
+        end loop;
+        update telegram_poll set next_offset = v_max + 1, request_id = null where id = 1;
+      else
+        update telegram_poll set request_id = null where id = 1;   -- ошибка Telegram: спросим ещё раз
+      end if;
+      s.request_id := null;
+    elsif s.requested_at < now() - interval '20 seconds' then
+      update telegram_poll set request_id = null where id = 1;
+      s.request_id := null;
+    end if;
+  end if;
+  -- новый запрос, только если кто-то сейчас подключает чат
+  if s.request_id is null and exists (select 1 from trips where tg_link_code is not null
+                                        and tg_link_started_at > now() - interval '30 minutes') then
+    select next_offset into s.next_offset from telegram_poll where id = 1;
+    v_req := net.http_post(
+      url := 'https://api.telegram.org/bot' || v_token || '/getUpdates',
+      body := jsonb_build_object('offset', s.next_offset, 'timeout', 0, 'allowed_updates', jsonb_build_array('message')),
+      headers := '{"Content-Type": "application/json"}'::jsonb, timeout_milliseconds := 8000);
+    update telegram_poll set request_id = v_req, requested_at = now() where id = 1;
+  end if;
+end $$;
+revoke execute on function public._tg_poll() from public, anon, authenticated;
+
+-- Какой чат подключён к поездке. Пока идёт подключение — заодно проверяет новые сообщения бота.
+create or replace function public.telegram_chat(p_token uuid)
+returns json language plpgsql security definer set search_path = public as $$
+declare r record; t trips; v_waiting boolean;
+begin
+  select * into r from _trip_role(p_token);
+  if r.trip_id is null then raise exception 'TRIP_NOT_FOUND'; end if;
+  if r.role <> 'edit' then raise exception 'FORBIDDEN'; end if;
+  select * into t from trips where id = r.trip_id;
+  v_waiting := t.tg_link_code is not null and t.tg_link_started_at > now() - interval '30 minutes';
+  if v_waiting then
+    perform _tg_poll();
+    select * into t from trips where id = r.trip_id;
+    v_waiting := t.tg_link_code is not null;
+  end if;
+  return json_build_object('linked', t.tg_chat_id is not null, 'title', t.tg_chat_title,
+                           'waiting', v_waiting, 'team_chat', r.is_demo and t.tg_chat_id is null);
+end $$;
+
+-- Отключить свой чат (итоги учебной поездки снова пойдут в тестовый чат команды).
+create or replace function public.telegram_unlink(p_token uuid)
+returns json language plpgsql security definer set search_path = public as $$
+declare r record;
+begin
+  select * into r from _trip_role(p_token);
+  if r.trip_id is null then raise exception 'TRIP_NOT_FOUND'; end if;
+  if r.role <> 'edit' then raise exception 'FORBIDDEN'; end if;
+  update trips set tg_chat_id = null, tg_chat_title = null, tg_link_code = null, tg_link_started_at = null
+  where id = r.trip_id;
+  return json_build_object('linked', false, 'team_chat', r.is_demo);
 end $$;
 
 -- Для панели метрик: журнал отправок (текст сообщения — только у учебных поездок).
@@ -795,6 +938,9 @@ grant execute on function public.telegram_send(uuid, jsonb, boolean, text)      
 grant execute on function public.telegram_status(uuid, bigint)                                           to anon, authenticated;
 grant execute on function public.get_telegram_log(boolean, int)                                          to anon, authenticated;
 grant execute on function public.get_telegram_stats(boolean)                                             to anon, authenticated;
+grant execute on function public.telegram_link_start(uuid, text)                                         to anon, authenticated;
+grant execute on function public.telegram_chat(uuid)                                                     to anon, authenticated;
+grant execute on function public.telegram_unlink(uuid)                                                   to anon, authenticated;
 
 -- ---------- Настройки Telegram ----------------------------------------
 -- Вставьте токен бота и id чата вместо пустых строк в своей копии файла

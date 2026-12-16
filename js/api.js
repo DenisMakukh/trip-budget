@@ -11,6 +11,7 @@ const MESSAGES = {
   NOT_FOUND: 'Эта запись уже удалена. Список обновлён.',
   SERVER: 'Сервер не смог выполнить запрос. Попробуйте ещё раз через минуту.',
   NO_SCHEMA: 'База данных ещё не настроена: выполните supabase/schema.sql в Supabase.',
+  TG_NO_CHAT: 'Сначала подключите Telegram-чат компании: нажмите «Подключить Telegram-чат».',
   TG_NOT_CONFIGURED: 'Отправка в Telegram ещё не настроена: нужны бот и id чата в Supabase Vault (docs/TELEGRAM_SETUP.md).',
 };
 

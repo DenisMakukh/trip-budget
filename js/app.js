@@ -1,3 +1,4 @@
+import { TG_BOT } from './config.js';
 import { rpc, track, flushQueue, ApiError, newId, sessionId, SIMULATE_FAIL } from './api.js';
 import {
   CATEGORIES, CURRENCIES, DEFAULT_RATES, BASE, fmt, parseNum, toBase, round2,
@@ -6,7 +7,7 @@ import {
 } from './calc.js';
 
 const app = document.getElementById('app');
-const state = { token: null, data: null, showSettlement: false, reqId: null, payReqId: null, tg: null };
+const state = { token: null, data: null, showSettlement: false, reqId: null, payReqId: null, tg: null, tgChat: null };
 
 // ---------- утилиты интерфейса -------------------------------------------
 
@@ -243,7 +244,7 @@ async function createDemo() {
 async function openTrip(token, { silent = false } = {}) {
   const isNew = state.token !== token;
   state.token = token;
-  if (isNew) { state.showSettlement = false; state.reqId = null; state.payReqId = null; state.tg = null; }
+  if (isNew) { state.showSettlement = false; state.reqId = null; state.payReqId = null; state.tg = null; state.tgChat = null; }
   if (!silent) app.innerHTML = '<div class="loading"><div class="spinner"></div>Загружаем поездку…</div>';
   try {
     state.data = await rpc('get_trip', { p_token: token });
@@ -611,7 +612,7 @@ function bindTrip() {
     document.getElementById('settlement').innerHTML = settlementHtml(participants, expenses, payments, name, state.data.role === 'edit');
     document.getElementById('settle-btn').textContent = 'Пересчитать';
     const tgBox = document.getElementById('tg-box');
-    if (tgBox) { tgBox.hidden = false; renderTg(); if (!state.tg) loadTgStatus(); }
+    if (tgBox) { tgBox.hidden = false; renderTg(); if (!state.tg) loadTgStatus(); if (!state.tgChat) loadTgChat(); }
     const n = settle(computeBalances(participants, expenses, payments)).length;
     track('settlement_viewed', token, {
       transfers: n, expenses: expenses.length, payments: payments.length,
@@ -628,6 +629,8 @@ function bindTrip() {
   function renderTg() {
     if (!tgBox) return;
     const s = state.tg;
+    const c = state.tgChat;
+    const canSend = c && (c.linked || c.team_chat);
     let status = '';
     if (s?.status === 'pending') {
       status = '<p class="tg-status" role="status"><span class="spinner spinner-sm"></span> Отправляем в Telegram…</p>';
@@ -639,16 +642,99 @@ function bindTrip() {
       status = `<p class="tg-status tg-bad" role="alert">✕ ${h(s.error)}</p>`;
     }
     const busy = s?.status === 'pending';
+    if (!canSend || c.waiting) status = '';   // статус относится к отправке, а отправлять пока некуда
+
+    let chat = '';
+    if (!c) {
+      chat = '<p class="tg-chat muted"><span class="spinner spinner-sm"></span> Проверяем, какой чат подключён…</p>';
+    } else if (c.waiting) {
+      chat = `<p class="tg-chat" role="status"><span class="spinner spinner-sm"></span> Ждём, когда бота добавят в группу. В Telegram выберите группу компании и подтвердите добавление бота.<br>
+        <a href="${h(tgLink(c.code))}" target="_blank" rel="noopener">Открыть Telegram ещё раз</a> · <button type="button" class="link" data-tg="cancel">Отмена</button></p>`;
+    } else if (c.linked) {
+      chat = `<p class="tg-chat">Чат: <b>«${h(c.title || 'Telegram-чат')}»</b> · <button type="button" class="link" data-tg="link">Сменить</button> · <button type="button" class="link" data-tg="unlink">Отключить</button></p>`;
+    } else if (c.team_chat) {
+      chat = '<p class="tg-chat muted">Учебная поездка: итог уйдёт в тестовый чат команды. <button type="button" class="link" data-tg="link">Подключить свой чат</button></p>';
+    } else {
+      chat = '<p class="tg-chat muted">Подключите общий чат компании в Telegram: бот пришлёт туда, кто кому сколько должен.</p>';
+    }
+    if (c?.error) chat += `<p class="tg-status tg-bad" role="alert">✕ ${h(c.error)}</p>`;
+
+    const actions = canSend && !c.waiting
+      ? `${state.data.trip.is_demo ? '<button type="button" class="link" data-tg="error" title="Отправить в несуществующий чат, чтобы проверить обработку ошибки">Проверить ошибку</button>' : ''}
+         <button type="button" class="btn ${s?.status === 'failed' ? 'btn-primary' : 'btn-ghost'} btn-sm" data-tg="send" ${busy ? 'disabled' : ''}>
+           ${s?.status === 'failed' ? 'Повторить' : 'Отправить итог в Telegram'}</button>`
+      : (c && !c.waiting ? '<button type="button" class="btn btn-primary btn-sm" data-tg="link">Подключить Telegram-чат</button>' : '');
     tgBox.innerHTML = `
       <div class="row-between tg-row">
         <span class="tg-title">Итог в Telegram-чат компании</span>
-        <span class="tg-actions">
-          ${state.data.trip.is_demo ? '<button type="button" class="link" data-tg="error" title="Отправить в несуществующий чат, чтобы проверить обработку ошибки">Проверить ошибку</button>' : ''}
-          <button type="button" class="btn ${s?.status === 'failed' ? 'btn-primary' : 'btn-ghost'} btn-sm" data-tg="send" ${busy ? 'disabled' : ''}>
-            ${s?.status === 'failed' ? 'Повторить' : 'Отправить итог в Telegram'}</button>
-        </span>
+        <span class="tg-actions">${actions}</span>
       </div>
+      ${chat}
       ${status}`;
+  }
+
+  const tgLink = (code) => `https://t.me/${TG_BOT}?startgroup=${encodeURIComponent(code || '')}`;
+
+  async function loadTgChat() {
+    try {
+      const c = await rpc('telegram_chat', { p_token: token });
+      state.tgChat = { ...c, code: state.tgChat?.code };
+    } catch (err) {
+      state.tgChat = { linked: false, team_chat: state.data.trip.is_demo, error: err.message };
+    }
+    renderTg();
+    if (state.tgChat.waiting) waitTgChat();
+  }
+
+  let tgWaiting = false;
+  async function waitTgChat() {
+    if (tgWaiting) return;
+    tgWaiting = true;
+    try {
+      for (let i = 0; i < 90 && state.tgChat?.waiting && state.token === token; i++) {
+        await new Promise((r) => setTimeout(r, 2000));
+        if (!state.tgChat?.waiting || state.token !== token) break;
+        try {
+          const c = await rpc('telegram_chat', { p_token: token });
+          if (!state.tgChat?.waiting) break;            // нажали «Отмена»
+          state.tgChat = { ...c, code: state.tgChat.code };
+          if (c.linked) { state.tg = null; toast(`Чат «${c.title}» подключён — бот прислал туда приветствие`); }
+        } catch { /* сеть моргнула — спросим ещё раз */ }
+        renderTg();
+      }
+      if (state.tgChat?.waiting && state.token === token) {
+        state.tgChat = { ...state.tgChat, waiting: false, error: 'Бот так и не появился в группе. Нажмите «Подключить» ещё раз.' };
+        renderTg();
+      }
+    } finally { tgWaiting = false; }
+  }
+
+  async function linkTg() {
+    // окно открываем сразу по нажатию, иначе браузер посчитает его всплывающей рекламой
+    const win = window.open('', '_blank');
+    try {
+      const res = await rpc('telegram_link_start', { p_token: token, p_session: sessionId() }, { mutation: true });
+      state.tgChat = { ...(state.tgChat || {}), waiting: true, code: res.code, error: null };
+      if (win) win.location.href = tgLink(res.code);
+      renderTg();
+      waitTgChat();
+    } catch (err) {
+      if (win) win.close();
+      state.tgChat = { ...(state.tgChat || {}), waiting: false, error: err.message };
+      if (err.code === 'FORBIDDEN') track('view_only_blocked', token, { action: 'telegram_link' });
+      renderTg();
+    }
+  }
+
+  async function unlinkTg() {
+    try {
+      const c = await rpc('telegram_unlink', { p_token: token }, { mutation: true });
+      state.tgChat = c; state.tg = null;
+      toast('Чат отключён');
+    } catch (err) {
+      state.tgChat = { ...state.tgChat, error: err.message };
+    }
+    renderTg();
   }
 
   async function pollTg(logId) {
@@ -681,6 +767,7 @@ function bindTrip() {
         else toast(res.retry ? 'Повторяем отправку в Telegram' : 'Отправляем итог в Telegram');
       } catch (err) {
         state.tg = { status: 'error', error: err.message };
+        if (err.code === 'TG_NO_CHAT') { state.tgChat = { linked: false, team_chat: false }; }
         if (err.code === 'FORBIDDEN') track('view_only_blocked', token, { action: 'telegram_send' });
       }
     });
@@ -693,8 +780,11 @@ function bindTrip() {
       const act = ev.target.closest('[data-tg]')?.dataset.tg;
       if (act === 'send') sendTg(false);
       if (act === 'error') sendTg(true);
+      if (act === 'link') linkTg();
+      if (act === 'unlink') unlinkTg();
+      if (act === 'cancel') { state.tgChat = { ...state.tgChat, waiting: false }; renderTg(); }
     });
-    if (state.showSettlement) { renderTg(); if (!state.tg) loadTgStatus(); }
+    if (state.showSettlement) { renderTg(); if (!state.tg) loadTgStatus(); if (!state.tgChat) loadTgChat(); }
   }
 
   // --- форма перевода с калькулятором валют
